@@ -14,6 +14,8 @@
 #   R  robustness core               (s01 s02 s04 s05 s07 s12)
 #   P  parallel visibility           (s22, plus s26 on the main branch)
 #   M  shared-memory layout          (s18)
+#   V  session-local mode           (s40-s44: mode GUC, cross-session
+#                                     invisibility, parallel, bar, view)
 #   L  GUC off arm, stable branches  (s27)
 #   I  worker index instrumentation  (s26, main branch only)
 #   X  everything else shipped       (s03 s06 s08 s10 s14 s15 s19 s23)
@@ -33,6 +35,7 @@ GROUP_D="s29_dml_insert_values.sh s30_dml_insert_select.sh s31_dml_on_conflict.s
 GROUP_R="s01_cancel.sh s02_error.sh s04_cursor.sh s05_srf.sh s07_auto_explain.sh s12_nonpreload.sh s28_pgss_coload.sh"
 GROUP_P="s22_parallel_visibility.sh"
 GROUP_M="s18_memory.sh"
+GROUP_V="s40_local_mode_preloaded.sh s41_mode_guc_validation.sh s42_local_mode_parallel.sh s43_local_mode_bar.sh s44_local_mode_view_empty.sh"
 GROUP_L="s27_plp_off.sh"
 GROUP_I="s26_sd2_verify.sh"
 GROUP_X="s03_prepared.sh s06_limit.sh s08_parallel.sh s10_capacity.sh s14_bar_interval.sh s15_bar_suppress.sh s19_bar_off_regression.sh s23_operator_matrix.sh"
@@ -42,7 +45,7 @@ GROUP_P_MAIN="s22_parallel_visibility.sh s26_sd2_verify.sh"
 
 args="${*:-}"
 if [ -z "$args" ]; then
-  args="S D R P M"
+  args="S D R P M V"
   # GUC off arm exists only where the GUC exists (PG <= 18 branches)
   if [ -f "$TESTS_DIR/scenarios/s27_plp_off.sh" ]; then
     args="$args L"
@@ -61,6 +64,7 @@ for a in $args; do
          SCENARIOS="$SCENARIOS $GROUP_P_MAIN"
        fi ;;
     M) SCENARIOS="$SCENARIOS $GROUP_M" ;;
+    V) SCENARIOS="$SCENARIOS $GROUP_V" ;;
     L) SCENARIOS="$SCENARIOS $GROUP_L" ;;
     I) SCENARIOS="$SCENARIOS $GROUP_I" ;;
     X) SCENARIOS="$SCENARIOS $GROUP_X" ;;

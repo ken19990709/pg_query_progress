@@ -14,10 +14,15 @@
  *	node progress  = min(1, rows emitted / max(plan_rows, 1))
  *	global progress= sum(self_cost * node progress) / sum(self_cost)
  *
- * Snapshots are published to a per-backend slot in shared memory (indexed
- * by ProcNumber) and read by the pg_query_progress() SRF from any session.
+ * Snapshots are published to a per-backend slot and read by the
+ * pg_query_progress() SRF from any session.  pg_query_progress.mode selects
+ * what backs that slot: shared mode uses the backend's slot in shared memory
+ * (indexed by ProcNumber); local mode uses a backend-private mirror of the
+ * same layout, so the in-session bar works with no shared memory at all and
+ * nothing of the query is visible to other sessions.
  *
- * Must be loaded via shared_preload_libraries (absolute path works).
+ * The multi-session view requires shared_preload_libraries (absolute path
+ * works); the in-session bar works from a plain load (mode = auto/local).
  *
  * One source tree builds against every supported PostgreSQL major; all
  * version differences are confined to pgqp_compat.h (plus the single
@@ -81,7 +86,28 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 
+/*
+ * pg_query_progress.mode: where a tracked query publishes to.  The GUC is
+ * an enum, so its backing variable is an int; PGQP_MODE_AUTO is 0 because
+ * it is the boot value.
+ */
+typedef enum PgQPMode
+{
+	PGQP_MODE_AUTO = 0,			/* shared when preloaded, else local */
+	PGQP_MODE_SHARED,			/* this backend's slot in shared memory */
+	PGQP_MODE_LOCAL				/* a backend-private mirror; no shmem */
+} PgQPMode;
+
+static const struct config_enum_entry pgqp_mode_options[] =
+{
+	{"auto", PGQP_MODE_AUTO, false},
+	{"shared", PGQP_MODE_SHARED, false},
+	{"local", PGQP_MODE_LOCAL, false},
+	{NULL, 0, false}
+};
+
 /* GUC-backed variables. */
+static int	pgqp_mode = PGQP_MODE_AUTO;
 static bool pgqp_track = true;
 static int	pgqp_max_query_len = PGQP_TRUNAME;
 /* v2 in-session bar, all PGC_USERSET; v5 flips the ANSI default to on */
@@ -103,7 +129,8 @@ typedef struct PgQPEntry
 {
 	QueryDesc  *queryDesc;		/* identity guard for Finish/End hooks */
 	PlanState  *root_state;		/* queryDesc->planstate at start */
-	PgQPSlot  *slot;			/* &pgqp_slots[my proc number] */
+	PgQPSlot  *slot;			/* this backend's shmem slot, or the
+								 * backend-local mirror when entry->local */
 	int64		slot_seq;		/* slot seq of this query (v3 merge key) */
 	double		last_progress;	/* monotonic clamp, backend-side */
 	bool		drained;		/* root returned EOF slot */
@@ -124,6 +151,22 @@ typedef struct PgQPEntry
 	 * query.  See the D-hat computation in pgqp_walk_node.
 	 */
 	bool		leader_participation;
+
+	/*
+	 * Dual mode: the pg_query_progress.mode resolution as of this query's
+	 * ExecutorStart, written once by pgqp_begin_track and read for the rest
+	 * of the query.  The tick / walk / publish / bar paths never read the
+	 * GUC again, so the entry keeps its mode until detach even if the
+	 * variable is moved under the running query (set_config() called by the
+	 * statement itself).
+	 *
+	 * true = slot is NOT the shmem slot but a backend-private mirror of the
+	 * same layout, allocated from pgqp_ctx and freed by pgqp_detach_entry.
+	 * Such a query publishes nothing to shared memory -- no slot claim, no
+	 * worker-table claim, no leader-side merge -- which makes local mode
+	 * the same thing on a preloaded and on a non-preloaded server.
+	 */
+	bool		local;			/* slot is the backend-local mirror */
 } PgQPEntry;
 
 static PgQPEntry *pgqp_entry = NULL;
@@ -183,6 +226,7 @@ static_assert(PGQP_WTAB_SIZE == 3211280,
 /* one-time flags */
 static bool pgqp_exit_registered = false;
 static bool pgqp_srf_warned = false;
+static bool pgqp_mode_warned = false;	/* explicit shared mode, no shmem */
 
 const char *const pgqp_state_names[] =
 {
@@ -218,6 +262,7 @@ static void pgqp_maybe_publish(PgQPEntry *entry);
 static void pgqp_publish(PgQPEntry *entry, bool force_done);
 static void pgqp_set_slot_state(PgQPEntry *entry, PgQPSlotState state);
 
+static bool pgqp_mode_is_local(void);
 static bool pgqp_should_track(QueryDesc *queryDesc, int eflags);
 static void pgqp_begin_track(QueryDesc *queryDesc);
 static void pgqp_detach_entry(PgQPEntry *entry);
@@ -263,7 +308,8 @@ typedef struct PgQPAccum
 
 typedef struct PgQPWalk
 {
-	int			leader_proc;	/* merging leader's ProcNumber */
+	int			leader_proc;	/* merging leader's ProcNumber; -1 = local
+								 * entry (no merge: pgqp_publish) */
 	int64		leader_seq;		/* leader slot seq (query generation) */
 	bool		leader_participation;	/* entry snapshot, read-only here */
 	double		divisor[PGQP_MAX_GATHER_DEPTH];
@@ -295,16 +341,63 @@ static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 
 /*
- * Module load callback.  Mirrors pg_stat_statements: only take over the
- * system when loaded via shared_preload_libraries (pg_stat_statements.c:400).
- * When loaded on demand (LOAD), no hooks are installed and the SRF reports
- * empty with a one-time WARNING.
+ * Module load callback.  Two kinds of load path, one body.
+ *
+ * - shared_preload_libraries, in the postmaster: today's behavior.  The
+ *   shmem hooks are installed so the postmaster carves out the slot array
+ *   and the worker table, and every backend inherits the result; the
+ *   default mode=auto resolves to shared.
+ *
+ * - every other load (LOAD, session_preload_libraries, the fmgr pull-in of
+ *   a pg_query_progress() call, the C-function validator under CREATE
+ *   EXTENSION, the parallel worker's library restore): NO shmem hooks.
+ *   Only the postmaster ever calls them, and they are what makes pgqp
+ *   non-NULL, so the shmem statics stay NULL here and mode=auto resolves to
+ *   session-local tracking (pgqp_mode_is_local).
+ *
+ * What every load path needs is defined unconditionally: the GUCs (a
+ * parallel worker's RestoreGUCState must find them before it can land the
+ * leader's values, and its RestoreLibraryState runs first), the
+ * xact/subxact callbacks, and the executor hooks.  A preloaded server with
+ * default GUC values runs exactly the code it ran before this split.
+ *
+ * _PG_init runs at most once per process per library file: core's
+ * file_list match short-circuits a repeat LOAD (dfmgr.c), so preloading a
+ * library and then LOADing the same file neither redefines its GUCs nor
+ * re-chains the hooks.
  */
 void
 _PG_init(void)
 {
-	if (!process_shared_preload_libraries_in_progress)
-		return;
+	bool		preloaded = process_shared_preload_libraries_in_progress;
+
+	/*
+	 * Dual mode.  PGC_SUSET for the same reason as track: mode decides
+	 * whether this session's queries are observable through the
+	 * multi-session view, a data-plane decision and not a presentation
+	 * knob.  On a preloaded server the GUCs exist in every session with no
+	 * load at all, so a USERSET mode would hand any user a one-SET
+	 * monitoring-evasion switch against a view the SQL script deliberately
+	 * revokes from PUBLIC.  Ordinary users never need to SET it: auto
+	 * resolves local by itself where nothing is preloaded, and ALTER ROLE /
+	 * ALTER DATABASE ... SET is the admin path for pinning one.
+	 *
+	 * No check or assign hook.  The value is read at exactly two points: the
+	 * leader's ExecutorStart (pgqp_should_track decides, pgqp_begin_track
+	 * snapshots the resolution into entry->local) and the worker's
+	 * pgqp_worker_register.
+	 */
+	DefineCustomEnumVariable("pg_query_progress.mode",
+							 "Selects whether tracked queries are visible to other sessions.",
+							 "shared publishes to a shared slot readable by other sessions (requires shared_preload_libraries); local keeps progress in this session only, without shared memory; auto picks shared when the library is preloaded and local otherwise.",
+							 &pgqp_mode,
+							 PGQP_MODE_AUTO,
+							 pgqp_mode_options,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomBoolVariable("pg_query_progress.track",
 							 "Enable per-query progress tracking.",
@@ -401,11 +494,20 @@ _PG_init(void)
 	 * supported major (20devel still carries it alongside the newer
 	 * RegisterShmemCallbacks), so all release branches of this project
 	 * share a single code path here.
+	 *
+	 * Postmaster only, exactly as before the load-path split: no regular
+	 * backend ever calls these hooks (only the processes that create or
+	 * attach the shared memory do), and pgqp_shmem_startup asserts
+	 * !IsUnderPostmaster.  A backend-side load would only set dead pointers
+	 * in its own address space.
 	 */
-	prev_shmem_request_hook = shmem_request_hook;
-	shmem_request_hook = pgqp_shmem_request;
-	prev_shmem_startup_hook = shmem_startup_hook;
-	shmem_startup_hook = pgqp_shmem_startup;
+	if (preloaded)
+	{
+		prev_shmem_request_hook = shmem_request_hook;
+		shmem_request_hook = pgqp_shmem_request;
+		prev_shmem_startup_hook = shmem_startup_hook;
+		shmem_startup_hook = pgqp_shmem_startup;
+	}
 
 	/*
 	 * Error-path coverage requires both callback kinds: XactEvent has no
@@ -576,6 +678,43 @@ pgqp_shmem_startup(void)
  */
 
 /*
+ * Resolve pg_query_progress.mode into the effective mode of this process:
+ *
+ *	local				-> true
+ *	shared				-> false
+ *	auto (the default)	-> pgqp == NULL, i.e. local exactly when the library
+ *						   was not loaded via shared_preload_libraries
+ *
+ * pgqp is set once, by the shmem startup hook in the postmaster, and
+ * inherited by fork; no runtime load path runs that hook, so "no shmem" is
+ * a property of the server, not of the moment.  auto is thereby the only
+ * value that needs no configuration on either kind of server: shared (and
+ * so the multi-session behavior) where shared memory exists, local where
+ * it does not.
+ *
+ * The GUC is read at exactly two points, once per query each: the leader's
+ * ExecutorStart (pgqp_should_track decides, pgqp_begin_track snapshots the
+ * answer into entry->local) and the worker's pgqp_worker_register.  The
+ * snapshot is what keeps a change under a running statement inert: SET and
+ * a SIGHUP config reload only land at a command boundary, and the one way
+ * to move the variable under the statement itself -- set_config() called
+ * by the query -- reaches nothing, because no tick / walk / publish / bar
+ * path reads the GUC again; it takes effect at the next tracked query.
+ * Consequently only an explicit shared can resolve to
+ * "shared, no shared memory"; pgqp_should_track honors that as inert, with
+ * a one-time warning.  auto never takes that branch.
+ */
+static bool
+pgqp_mode_is_local(void)
+{
+	if (pgqp_mode == PGQP_MODE_LOCAL)
+		return true;
+	if (pgqp_mode == PGQP_MODE_SHARED)
+		return false;
+	return (pgqp == NULL);		/* auto: local iff no shared memory */
+}
+
+/*
  * Decide whether this ExecutorStart should be tracked.  Conditions per
  * Decide whether this ExecutorStart should be tracked: regular backend,
  * top-level (nesting_level == 0, the
@@ -595,6 +734,12 @@ pgqp_shmem_startup(void)
  * path before this function is reached (pgqp_ExecutorStart branches on
  * IsParallelWorker() first); the early-out below stays as defense in
  * depth.
+ *
+ * Dual mode: the filters above settle WHETHER to track; the mode check
+ * after them decides WHERE the tracked query lives (a session-local mirror
+ * or this backend's shmem slot).  Only the shared path is subject to the
+ * ProcNumber bound, which is a bound of the shared slot array.  See
+ * pgqp_mode_is_local.
  */
 static bool
 pgqp_should_track(QueryDesc *queryDesc, int eflags)
@@ -622,6 +767,38 @@ pgqp_should_track(QueryDesc *queryDesc, int eflags)
 		return false;
 	if (queryDesc->estate == NULL || queryDesc->planstate == NULL)
 		return false;
+
+	/*
+	 * Dual mode: a session-local query needs no slot in the shared array,
+	 * so the procnumber/nslots bound below does not apply to it -- which is
+	 * what lets it track on a server with no shared memory at all.  The
+	 * resolution is re-read and snapshotted by pgqp_begin_track.
+	 */
+	if (pgqp_mode_is_local())
+		return true;
+
+	/*
+	 * Shared mode from here on.  Hooks are installed on every load path,
+	 * so reaching this without shared memory is possible: exactly when the
+	 * GUC explicitly says shared on a non-preloaded server.  Honor the
+	 * value as inert rather than fall back (a fall back would make the GUC
+	 * misreport the active mode) and say so once per session.  Before the
+	 * mode GUC, hooks existed only when preloaded, so pgqp was never NULL
+	 * at this point; the load-path split in _PG_init is what makes this
+	 * check load-bearing.
+	 */
+	if (pgqp == NULL)
+	{
+		if (!pgqp_mode_warned)
+		{
+			pgqp_mode_warned = true;
+			ereport(WARNING,
+					(errmsg("pg_query_progress.mode=shared requires shared_preload_libraries"),
+					 errdetail("This session is not tracking queries."),
+					 errhint("Use mode=auto (or local) for session-local tracking without a restart.")));
+		}
+		return false;
+	}
 	if (PGQP_MY_PROCNO() < 0 || PGQP_MY_PROCNO() >= pgqp->nslots)
 		return false;
 	return true;
@@ -826,6 +1003,19 @@ pgqp_wtab_node_rows(PgQPWalk *ctx, int node_id)
 	int			root;
 	int			w;
 
+	/*
+	 * Dual mode: a local entry (leader_proc == -1, set by pgqp_publish)
+	 * merges nothing.  This has to be the FIRST check, ahead of the strip
+	 * arithmetic below: the sentinel would otherwise reach the index as
+	 * (-1 + root) % PGQP_WSTRIPS, and with root == 0 (the defensive
+	 * no-lefttree Gather shape) that is -1 -- one strip before the table,
+	 * an out-of-bounds read.  The claim filter further down could never
+	 * match -1 (every live claim writes leader_proc >= 0); this guard makes
+	 * that structural instead of incidental, on preloaded servers too where
+	 * the table exists.
+	 */
+	if (ctx->leader_proc < 0)
+		return 0.0;
 	if (pgqp_wtab == NULL || ctx->depth <= 0 ||
 		node_id < 1 || node_id > PGQP_WNODES)
 		return 0.0;				/* callers pass depth > 0; belt and braces */
@@ -1342,6 +1532,31 @@ pgqp_worker_register(QueryDesc *queryDesc, int eflags)
 	if (!pgqp_track || pgqp == NULL || pgqp_wtab == NULL || pgqp_slots == NULL)
 		return;
 	/*
+	 * Dual mode: a local leader publishes nothing to shared memory, so its
+	 * workers claim no worker-table entries either.  Belt and braces on top
+	 * of the slot admission gate below: a local leader never claims its
+	 * shmem slot, so its workers could not pass that RUNNING check anyway.
+	 *
+	 * Reading the GUC here is safe.  Core copies the leader's GUC state into
+	 * the parallel context when that context is created -- on the Gather's
+	 * first execution, or on a rescan after the context was torn down
+	 * (ExecInitParallelPlan -> InitializeParallelDSM, parallel.c) -- which
+	 * is during the leader's ExecutorRun, after the leader has snapshotted
+	 * its mode at ExecutorStart; every worker of the context restores that
+	 * copy.  So the worker's pg_query_progress.mode is the leader's value as
+	 * of the Gather's first execution.  The two agree unless the session's
+	 * value was changed at a command boundary in between (SET and a SIGHUP
+	 * reload land only there; an in-query set_config() cannot split them,
+	 * being parallel-unsafe: a query that calls it gets no parallel plan).
+	 * And no disagreement is observable as corrupt data in either direction:
+	 * a worker resolving local under a shared leader just stops reporting (a
+	 * bounded undercount, never a phantom row), and a worker resolving shared
+	 * under a local leader is refused by the admission gate below, because
+	 * that leader's slot is not RUNNING.
+	 */
+	if (pgqp_mode_is_local())
+		return;
+	/*
 	 * CMD_SELECT here is exact, not a leftover of the pre-v5 leader-side
 	 * filter: a worker's QueryDesc is rebuilt from the dummy PlannedStmt
 	 * that ExecSerializePlan constructs, whose commandType is hardcoded
@@ -1831,7 +2046,15 @@ pgqp_publish(PgQPEntry *entry, bool force_done)
 	double		p;
 
 	MemSet(&acc, 0, sizeof(acc));
-	ctx.leader_proc = PGQP_MY_PROCNO();
+	/*
+	 * Dual mode: a local entry carries the sentinel leader_proc = -1, the
+	 * one line of mode-specific code here.  Everything else -- walk, clamp,
+	 * and the slot stores below -- is the same on the shmem slot and on the
+	 * backend-local mirror that entry->slot then points to.  The sentinel
+	 * is what turns the walk's worker merge off for this query
+	 * (pgqp_wtab_node_rows returns before touching the table).
+	 */
+	ctx.leader_proc = entry->local ? -1 : PGQP_MY_PROCNO();
 	ctx.leader_seq = entry->slot_seq;
 	ctx.leader_participation = entry->leader_participation;
 	ctx.depth = 0;
@@ -2391,14 +2614,22 @@ pgqp_store_query_text(PgQPSlot *slot, const char *qtext)
 }
 
 /*
- * Claim this backend's slot, publish the initial zero snapshot.
+ * Attach this query to a slot and publish the initial zero snapshot.
+ *
+ * Dual mode: the slot is either this backend's shared-memory slot (shared
+ * mode, claimed here under its spinlock) or a backend-local mirror of the
+ * very same layout (local mode).  Everything after the selection -- the
+ * field-init critical section below, publish, the state transitions, the
+ * bar's reads -- goes through entry->slot and does not know which one it
+ * has.
  */
 static void
 pgqp_begin_track(QueryDesc *queryDesc)
 {
 	MemoryContext oldctx;
 	PgQPEntry  *entry;
-	PgQPSlot  *slot = &pgqp_slots[PGQP_MY_PROCNO()];
+	PgQPSlot  *slot;
+	bool		local = pgqp_mode_is_local();
 	TimestampTz start_time = GetCurrentTimestamp();
 
 	/*
@@ -2419,10 +2650,36 @@ pgqp_begin_track(QueryDesc *queryDesc)
 										 "pg_query_progress",
 										 ALLOCSET_DEFAULT_SIZES);
 
+	/*
+	 * Slot selection, the only mode-specific code on the attach path.  A
+	 * local query gets a zeroed mirror of PgQPSlot from pgqp_ctx: private
+	 * to this backend, alive exactly as long as the entry, freed by
+	 * pgqp_detach_entry.  Its mutex is a spinlock on MAXALIGNed palloc
+	 * memory -- the same primitive as the shmem slot's, minus contention,
+	 * which cannot exist for a single-writer backend-local struct -- so the
+	 * critical section below runs unchanged on either slot (the mirror's
+	 * seq starts at 0 and the ++ makes it 1; entry->slot_seq is never a
+	 * merge key for a local entry).
+	 *
+	 * Allocated before the entry and referenced only through it: should the
+	 * entry allocation fail (OOM), the mirror is an orphan chunk in pgqp_ctx
+	 * until backend exit, and pgqp_entry is still NULL, so the abort
+	 * callbacks have nothing dangling to chase.
+	 */
+	if (local)
+	{
+		slot = (PgQPSlot *) MemoryContextAllocZero(pgqp_ctx,
+												   sizeof(PgQPSlot));
+		SpinLockInit(&slot->mutex);
+	}
+	else
+		slot = &pgqp_slots[PGQP_MY_PROCNO()];
+
 	entry = (PgQPEntry *) MemoryContextAlloc(pgqp_ctx, sizeof(PgQPEntry));
 	entry->queryDesc = queryDesc;
 	entry->root_state = queryDesc->planstate;
 	entry->slot = slot;
+	entry->local = local;
 	entry->slot_seq = 0;		/* set under the spinlock below */
 	entry->last_progress = 0.0;
 	entry->drained = false;
@@ -2463,12 +2720,16 @@ pgqp_begin_track(QueryDesc *queryDesc)
 
 	pgqp_entry = entry;
 
-	/* forced publish #1: zero snapshot so monitors see the query at once */
+	/*
+	 * forced publish #1: zero snapshot so monitors see the query at once
+	 * (a local entry: the same publish, landing in its mirror)
+	 */
 	pgqp_publish(entry, false);
 
 	/*
 	 * Process-exit fallback for terminal states outliving the session.
-	 * Register once per backend.
+	 * Register once per backend; the callback itself no-ops where there is
+	 * no shared memory and for a backend that never claimed a slot.
 	 */
 	if (!pgqp_exit_registered)
 	{
@@ -2479,13 +2740,19 @@ pgqp_begin_track(QueryDesc *queryDesc)
 
 /*
  * Free the backend-private entry and clear pgqp_entry.
- * Never touches the slot or planstate.
+ * Never touches the shared slot or planstate.  A local entry's slot is not
+ * shared memory but the mirror pgqp_begin_track allocated for it, so that
+ * is freed here too, by exactly the lifecycle events that free the entry
+ * (ExecutorEnd, xact/subxact abort, stale-entry detach): the mirror exists
+ * only while a query is tracked.
  */
 static void
 pgqp_detach_entry(PgQPEntry *entry)
 {
 	Assert(entry == pgqp_entry);
 	pgqp_entry = NULL;
+	if (entry->local)
+		pfree(entry->slot);
 	pfree(entry);
 }
 
@@ -2717,6 +2984,13 @@ pgqp_backend_cleanup(int code, Datum arg)
  * Materialize-mode SRF: snapshot every non-IDLE slot
  * under its spinlock into a tuplestore.  When the library was not preloaded
  * (no shmem), return an empty set and emit one WARNING per session.
+ *
+ * Dual mode: session-local tracking is invisible here by definition.  The
+ * SRF scans the shared slot array, and a local query's slot is
+ * backend-private memory -- on a non-preloaded server there is nothing to
+ * scan at all (the warning below); on a preloaded server a mode=local
+ * session has no row, running or terminal, because it never claims its
+ * slot.  The in-session bar is the readout for a local query.
  */
 Datum
 pg_query_progress_srf(PG_FUNCTION_ARGS)
@@ -2747,7 +3021,8 @@ pg_query_progress_srf(PG_FUNCTION_ARGS)
 			pgqp_srf_warned = true;
 			ereport(WARNING,
 					(errmsg("pg_query_progress must be loaded via shared_preload_libraries"),
-					 errdetail("Returning an empty result set.")));
+					 errdetail("Returning an empty result set."),
+					 errhint("Only this multi-session view needs the preload; the in-session progress bar works after a plain load (pg_query_progress.mode = auto).")));
 		}
 		PG_RETURN_NULL();
 	}

@@ -73,9 +73,9 @@ To keep the comparison honest:
 - Progress is an estimate from the planner's cost model (row counts
   weighted by node costs), not an exact measurement; the terminal 100%
   is forced when the plan drains.
-- The library must be loaded at server start via
-  `shared_preload_libraries` (it allocates shared memory then); a plain
-  `LOAD` is not enough.
+- The multi-session view requires `shared_preload_libraries` (the
+  library allocates shared memory at server start); the in-session bar
+  also works from a plain load, in local or auto mode.
 - Typical measured overhead is sub-second per minute of query time,
   with worst-case hot shapes in the low single-digit percent (see
   [Benchmark methodology](#benchmark-methodology)).
@@ -201,9 +201,43 @@ Development note: against an uninstalled build tree you can skip
 shared_preload_libraries = '/path/to/repo/pg_query_progress.so'
 ```
 
-The library must be loaded via `shared_preload_libraries` (it allocates
-shared memory at server start); a plain `LOAD` is detected and the view
-returns an empty set with a one-time warning.
+Only the multi-session view requires `shared_preload_libraries` (the
+library allocates shared memory at server start).  The in-session bar
+also works from a plain load, in local or auto mode; without the preload
+the view returns an empty set with a one-time warning.
+
+### Session-local mode (no restart)
+
+No restart is needed to get the in-session bar -- loading the library in
+your own session is enough:
+
+```sql
+LOAD 'pg_query_progress';              -- superuser
+SET pg_query_progress.bar = on;
+```
+
+With no `shared_preload_libraries`, the default `mode = auto` tracks this
+session locally: the bar renders as usual, nothing is published to other
+sessions, and the view stays empty (local data never leaves the session).
+No further setting is needed to get this.
+
+Loading is per session.  To arm it for every session of a role without a
+restart, hand out `session_preload_libraries` the usual way.  That GUC is
+read when a session starts, so it has to be set per role or per database,
+or come from the connection (for example
+`PGOPTIONS="-c session_preload_libraries=pg_query_progress"`); a plain
+`SET` inside an existing session loads nothing.
+
+```sql
+ALTER ROLE reporting SET session_preload_libraries = 'pg_query_progress';
+ALTER ROLE reporting SET pg_query_progress.bar = on;
+```
+
+`mode` is superuser-settable (the same tier as `track`), so pinning a mode
+for other users is an admin action:
+`ALTER ROLE reporting SET pg_query_progress.mode = 'local';` (or
+`ALTER DATABASE ... SET ...`) -- ordinary users cannot un-publish
+themselves on a preloaded server by flipping mode.
 
 ## Quick start
 
@@ -231,7 +265,7 @@ granted to PUBLIC; grant them to monitoring roles explicitly:
 GRANT SELECT ON pg_query_progress TO pg_monitor;
 ```
 
-(`track` itself is superuser-settable; see below.)
+(`track` and `mode` themselves are superuser-settable; see below.)
 
 ## GUC reference
 
@@ -239,6 +273,7 @@ All GUCs live under the reserved `pg_query_progress.` prefix.
 
 | GUC | Level | Default | Meaning |
 |---|---|---|---|
+| `mode` | superuser | `auto` | tracking target: shared = multi-session view (needs preload), local = this session only, no restart; auto = shared when preloaded, else local |
 | `track` | superuser | `on` | master switch for tracking (data plane; bar knobs are independent) |
 | `max_query_len` | user | 1024 | query text truncation bound stored per slot (128..1024) |
 | `bar` | user | `off` | render in-session progress-bar frames via NOTICE |
@@ -380,12 +415,33 @@ What that means per form:
   to appending one frame per line.  Non-psql drivers simply receive the
   escape bytes as part of the NOTICE text, which the wire protocol
   carries without harm.
+- Local mode is bar-only: `pg_query_progress.mode = local` (or `auto` on a
+  server without `shared_preload_libraries`) keeps everything in the
+  session, so the view shows nothing for its queries, during or after them
+  -- use shared mode for cross-session monitoring.  (A terminal row left
+  behind by an earlier shared query of the same session stays visible
+  until that session ends, as always.)
+- Parallel queries in local mode are tracked leader-only: until the
+  terminal frame the bar underestimates, roughly by the leader's share of
+  the parallel region (about 1/2.4 with two workers); the terminal frame
+  is exact.
+- On a server without `shared_preload_libraries`, any load of the library
+  arms session-local tracking for the rest of that session under `auto`:
+  `LOAD`, `session_preload_libraries`, `CREATE EXTENSION
+  pg_query_progress` (the C-function validator loads the `.so` under
+  `check_function_bodies = on`, the default), the `sed | psql` view install
+  from the SQL script header, or the first view/function call pulling the
+  library in.  Opt out with `SET pg_query_progress.mode = shared` or
+  `track = off` (both superuser-tier; admins can pin either as a role or
+  database default).
+- Mode changes take effect at the next tracked query, never mid-query.
 
 ## Testing
 
 See [tests/README.md](tests/README.md).  The suite bootstraps throwaway
 instances and covers the bar gate, cancellation/error paths, cursors,
-SRFs, parallel visibility, the shared-memory layout, co-existence with
+SRFs, parallel visibility, the shared-memory layout, session-local mode,
+co-existence with
 other preloaded extensions (pg_stat_statements), DML progress across
 all statement forms (values inserts, insert-select over a table scan --
 including the pinned fact that DML sources stay serial, `ON CONFLICT`,
