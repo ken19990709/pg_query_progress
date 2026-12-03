@@ -31,4 +31,5 @@
 ## Documentation
 
 <!-- Does README.md (or tests/README.md) need an update? If yes, include
-     it in this PR. -->
+     it in this PR. A change to README.md also needs the matching change
+     in its Simplified Chinese translation, README.zh-CN.md. -->

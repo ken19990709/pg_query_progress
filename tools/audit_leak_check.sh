@@ -10,6 +10,12 @@
 # misattribute the work to the PostgreSQL project.  It is meant to run
 # in CI and as a pre-release check; any hit blocks the merge.
 #
+# Besides the token patterns, every tracked file must be plain ASCII
+# (no typographic quotes or dashes, no pasted non-English notes).
+# README.zh-CN.md, the Simplified Chinese README, is the one exception:
+# it is non-ASCII by nature, so it is left out of that single check and
+# is still scanned against the token patterns.
+#
 # Inside a git work tree only TRACKED files are scanned (transient test
 # instances and their shimmed installs live under ignored paths and
 # carry machine-local paths by design); outside one, the raw tree is
@@ -39,7 +45,8 @@ if [ -d "$ROOT/.git" ] && command -v git > /dev/null 2>&1; then
         grep -rEn -I -f "$PATTERNS" "${FILES[@]}" && STATUS=1
         CODEFILES=$(printf "%s\n" "${FILES[@]}" | grep -E '\.(c|h|sql|sh|control)$|^Makefile$')
         [ -n "$CODEFILES" ] && grep -En "PostgreSQL Global Development Group" $CODEFILES && STATUS=1
-        grep -rnP -I '[^\x00-\x7F]' "${FILES[@]}" && STATUS=1
+        ASCIIFILES=$(printf "%s\n" "${FILES[@]}" | grep -vx 'README.zh-CN.md')
+        [ -n "$ASCIIFILES" ] && grep -rnP -I '[^\x00-\x7F]' $ASCIIFILES && STATUS=1
     fi
 else
     # raw tree scan
@@ -52,7 +59,7 @@ else
         --exclude-dir=.git --exclude=audit_leak_check.sh \
         . && STATUS=1
     # shellcheck disable=SC2086
-    grep -rnP '[^\x00-\x7F]' $EXCLUDES . && STATUS=1
+    grep -rnP '[^\x00-\x7F]' $EXCLUDES --exclude=README.zh-CN.md . && STATUS=1
 fi
 
 if [ "$STATUS" = "0" ]; then
