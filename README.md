@@ -1,5 +1,7 @@
 # pg_query_progress
 
+**English** | [Chinese (Simplified)](README.zh-CN.md)
+
 Live, cost-weighted **progress bars and percent-done estimates for any
 PostgreSQL query** -- `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` --
 while it runs: rendered **inside your own psql session** (NOTICE frames,
@@ -269,8 +271,8 @@ bitmap index subtrees fold into their parent; non-root Materialize nodes
 fold into their child.
 
 Parallel plans: workers run the same wrappers and publish per-node row
-counters into a shared worker table (seqlock-protected, keyed by leader id
-+ query serial + parallel-context root); the leader merges matching
+counters into a shared worker table (seqlock-protected, keyed by leader
+id + query serial + parallel-context root); the leader merges matching
 counters into its walk and restores the planner's division by the
 parallel divisor D-hat.  On PostgreSQL 18 and earlier, the divisor
 respects the `parallel_leader_participation` GUC as of query start: with

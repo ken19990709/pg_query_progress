@@ -77,9 +77,11 @@ and where the cherry-picks are going.
 - New behavior needs a scenario in tests/scenarios/, or a convincing
   argument for why it cannot be tested there.
 - Run `bash tools/audit_leak_check.sh` before submitting; it must
-  report 0 hits.
+  report 0 hits. That includes non-ASCII bytes: they are allowed only
+  in `README.zh-CN.md`.
 - If README.md is affected (new GUCs, new limitations, changed build or
-  test steps), update it in the same PR.
+  test steps), update it in the same PR, and mirror the change in its
+  Simplified Chinese translation, README.zh-CN.md.
 
 ## Code style
 
